@@ -7,6 +7,7 @@
 #include "proc.h"
 #include "vm.h"
 #include "pstat.h"
+#include "sleepstat.h"
 
 uint64
 sys_exit(void)
@@ -229,4 +230,27 @@ sys_getrhist(void)
   }
   kfree(buf);
   return count;
+}
+
+uint64
+sys_getsleepstat(void)
+{
+  uint64 procs_addr, summary_addr;
+  int max_procs;
+
+  argaddr(0, &procs_addr);
+  argaddr(1, &summary_addr);
+  argint(2, &max_procs);
+  return kgetsleepstat(procs_addr, summary_addr, max_procs);
+}
+
+uint64
+sys_getsleephist(void)
+{
+  uint64 hist_addr;
+  int max_events;
+
+  argaddr(0, &hist_addr);
+  argint(1, &max_events);
+  return kgetsleephist(hist_addr, max_events);
 }

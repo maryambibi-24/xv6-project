@@ -96,6 +96,15 @@ struct proc {
   uint64 sched_count;
   uint64 create_ticks;
   uint64 last_run_ticks;
+  uint64 sleep_count;
+  uint64 wakeup_count;
+  uint64 sleep_start_time;
+  uint64 sleep_start_ticks;
+  uint64 total_sleep_cycles;
+  uint64 total_sleep_ticks;
+  uint64 last_sleep_cycles;
+  uint64 max_sleep_cycles;
+  uint64 last_sleep_chan;
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

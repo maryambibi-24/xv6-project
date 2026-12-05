@@ -45,3 +45,5 @@ entry("uptime");
 entry("sync");
 entry("getrstat");
 entry("getrhist");
+entry("getsleepstat");
+entry("getsleephist");

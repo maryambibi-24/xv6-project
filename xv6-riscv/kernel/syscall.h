@@ -24,3 +24,5 @@
 
 #define SYS_getrstat 23
 #define SYS_getrhist 24
+#define SYS_getsleepstat 25
+#define SYS_getsleephist 26

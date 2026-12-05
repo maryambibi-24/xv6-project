@@ -152,9 +152,11 @@ UPROGS=\
 	$U/_sync\
 	$U/_pstat\
 	$U/_rstattest\
+	$U/_sleepmon\
+	$U/_sleeptest\
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+fs.img: mkfs/mkfs README.md $(UPROGS)
+	mkfs/mkfs fs.img README.md $(UPROGS)
 
 -include kernel/*.d user/*.d
 

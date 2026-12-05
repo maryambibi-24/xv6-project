@@ -105,6 +105,8 @@ extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_getrstat(void);
 extern uint64 sys_getrhist(void);
+extern uint64 sys_getsleepstat(void);
+extern uint64 sys_getsleephist(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -134,6 +136,8 @@ static uint64 (*syscalls[])(void) = {
   [SYS_sync]    = sys_sync,
   [SYS_getrstat] = sys_getrstat,
   [SYS_getrhist] = sys_getrhist,
+  [SYS_getsleepstat] = sys_getsleepstat,
+  [SYS_getsleephist] = sys_getsleephist,
   // clang-format on
 };
 

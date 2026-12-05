@@ -1,4 +1,5 @@
 #include "kernel/pstat.h"
+#include "kernel/sleepstat.h"
 
 #define SBRK_ERROR ((char *)-1)
 
@@ -29,6 +30,8 @@ int uptime(void);
 int sync(void);
 int getrstat(struct proc_rstat *, struct sys_rstat_summary *, int);
 int getrhist(struct rstat_sample *, int);
+int getsleepstat(struct proc_sleep_stat *, struct sys_sleep_summary *, int);
+int getsleephist(struct sleep_event *, int);
 
 // ulib.c
 int stat(const char *, struct stat *);

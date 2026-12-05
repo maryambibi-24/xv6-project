@@ -108,6 +108,8 @@ void            procdump(void);
 void            record_rstat_sample(uint64);
 int             get_rstat_history(struct rstat_sample *, int);
 int             rstat_snapshot_proc(int, struct proc_rstat *);
+int             kgetsleepstat(uint64, uint64, int);
+int             kgetsleephist(uint64, int);
 uint64          rstat_busy_cycles(void);
 
 // swtch.S

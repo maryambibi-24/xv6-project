@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "pstat.h"
+#include "sleepstat.h"
 
 struct cpu cpus[NCPU];
 
@@ -39,6 +40,12 @@ static uint64 rstat_last_total;
 // needed, never decreases); read with rstat_busy_cycles().
 static uint64 rstat_busy_total;
 
+struct spinlock sleephist_lock;
+struct sleep_event sleep_hist[SLEEP_HIST_LEN];
+static uint hist_idx;
+static uint hist_count;
+static uint64 event_seq;
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -65,6 +72,10 @@ procinit(void)
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
   initlock(&statlock, "statlock");
+  initlock(&sleephist_lock, "sleephist");
+  hist_idx = 0;
+  hist_count = 0;
+  event_seq = 0;
   rstat_head = 0;
   rstat_count = 0;
   rstat_last_total = 0;
@@ -74,6 +85,21 @@ procinit(void)
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
   }
+}
+
+// Reset sleep/wakeup state whenever a process slot is allocated or recycled.
+static void
+reset_proc_sleepstat(struct proc *p)
+{
+  p->sleep_count = 0;
+  p->wakeup_count = 0;
+  p->sleep_start_time = 0;
+  p->sleep_start_ticks = 0;
+  p->total_sleep_cycles = 0;
+  p->total_sleep_ticks = 0;
+  p->last_sleep_cycles = 0;
+  p->max_sleep_cycles = 0;
+  p->last_sleep_chan = 0;
 }
 
 // Must be called with interrupts disabled,
@@ -142,6 +168,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  reset_proc_sleepstat(p);
   p->cpu_ticks = 0;
   p->cpu_cycles = 0;
   p->last_sched_time = 0;
@@ -193,6 +220,7 @@ freeproc(struct proc *p)
   p->sched_count = 0;
   p->create_ticks = 0;
   p->last_run_ticks = 0;
+  reset_proc_sleepstat(p);
   p->name[0] = 0;
   p->chan = 0;
   p->killed = 0;
@@ -598,6 +626,51 @@ sleep_prepare(void *chan)
   release(&p->lock);
 }
 
+// Append a sleep/wakeup event. This helper owns only sleephist_lock.
+void
+log_sleep_event(int pid, const char *name, int event_type, uint64 chan,
+                uint64 now, uint now_ticks, uint64 duration_cycles)
+{
+  struct sleep_event *e;
+
+  acquire(&sleephist_lock);
+  e = &sleep_hist[hist_idx];
+  memset(e, 0, sizeof(*e));
+  event_seq++;
+  e->seq = event_seq;
+  e->timestamp_ticks = now_ticks;
+  e->timestamp_cycles = now;
+  e->pid = pid;
+  e->event_type = event_type;
+  safestrcpy(e->name, name, sizeof(e->name));
+  e->chan = chan;
+  e->duration_cycles = duration_cycles;
+  hist_idx = (hist_idx + 1) % SLEEP_HIST_LEN;
+  if (hist_count < SLEEP_HIST_LEN)
+    hist_count++;
+  release(&sleephist_lock);
+}
+
+static void
+record_proc_wakeup(struct proc *p, int event_type)
+{
+  uint64 now = r_time();
+  uint now_ticks = ticks;
+  uint64 cycles = now > p->sleep_start_time ?
+                  now - p->sleep_start_time : 0;
+  uint64 dticks = now_ticks >= p->sleep_start_ticks ?
+                  (uint64)(now_ticks - p->sleep_start_ticks) : 0;
+
+  p->wakeup_count++;
+  p->total_sleep_cycles += cycles;
+  p->total_sleep_ticks += dticks;
+  p->last_sleep_cycles = cycles;
+  if (cycles > p->max_sleep_cycles)
+    p->max_sleep_cycles = cycles;
+  log_sleep_event(p->pid, p->name, event_type, p->last_sleep_chan, now,
+                  now_ticks, cycles);
+}
+
 // Put the thread to sleep.  Assumes sleep_prepare() was called before.
 // If the channel registered by sleep_prepare() has been woken up in
 // the meantime, do not go to sleep, and instead return immediately.
@@ -605,9 +678,19 @@ void
 sleep(void)
 {
   struct proc *p = myproc();
+  uint64 now;
+  uint now_ticks;
 
   acquire(&p->lock);
   if (p->chan != 0) {
+    now = r_time();
+    now_ticks = ticks;
+    p->sleep_count++;
+    p->sleep_start_time = now;
+    p->sleep_start_ticks = now_ticks;
+    p->last_sleep_chan = (uint64)p->chan;
+    log_sleep_event(p->pid, p->name, SLEEP_EVT_SLEEP,
+                    (uint64)p->chan, now, now_ticks, 0);
     p->state = SLEEPING;
     sched();
   }
@@ -623,6 +706,8 @@ wakeup(void *chan)
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->chan == chan) {
+      if (p->state == SLEEPING)
+        record_proc_wakeup(p, SLEEP_EVT_WAKEUP);
       // If the process is waiting for wakeups on this channel,
       // signal that the wakeup happened by clearing p->chan.
       p->chan = 0;
@@ -653,7 +738,8 @@ kkill(int pid)
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
-        // Wake process from sleep().
+        record_proc_wakeup(p, SLEEP_EVT_KILLWAKE);
+        p->chan = 0;
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -766,6 +852,168 @@ rstat_snapshot_proc(int idx, struct proc_rstat *e)
   release(&p->lock);
   release(&wait_lock);
   return present;
+}
+
+// Snapshot sleep/wakeup data for one process slot.
+// The wait_lock/p->lock pair keeps parent and process state consistent.
+static int
+sleepstat_snapshot_proc(int idx, struct proc_sleep_stat *e)
+{
+  struct proc *p = &proc[idx];
+  int present = 0;
+
+  acquire(&wait_lock);
+  acquire(&p->lock);
+  if (p->state != UNUSED) {
+    uint64 now = r_time();
+    memset(e, 0, sizeof(*e));
+    e->pid = p->pid;
+    e->ppid = p->parent ? p->parent->pid : 0;
+    e->state = p->state;
+    safestrcpy(e->name, p->name, sizeof(e->name));
+    e->sleep_count = p->sleep_count;
+    e->wakeup_count = p->wakeup_count;
+    e->total_sleep_cycles = p->total_sleep_cycles;
+    e->total_sleep_ticks = p->total_sleep_ticks;
+    e->last_sleep_cycles = p->last_sleep_cycles;
+    e->max_sleep_cycles = p->max_sleep_cycles;
+    e->last_chan = p->last_sleep_chan;
+    if (p->state == SLEEPING) {
+      if (now > p->sleep_start_time)
+        e->current_sleep_cycles = now - p->sleep_start_time;
+      else
+        e->current_sleep_cycles = 0;
+    }
+    present = 1;
+  }
+  release(&p->lock);
+  release(&wait_lock);
+  return present;
+}
+
+// Copy per-process sleep statistics and a system-wide summary to user memory.
+// Entries are staged on a kernel page in bounded chunks; copyout runs after
+// process locks have been released.
+int
+kgetsleepstat(uint64 procs_addr, uint64 summary_addr, int max_procs)
+{
+  struct proc_sleep_stat *buf;
+  struct proc_sleep_stat entry;
+  struct sys_sleep_summary summary;
+  struct proc *me = myproc();
+  int i, count = 0, active = 0, staging_count = 0, copied_count = 0;
+  int entries_per_page;
+
+  if (procs_addr == 0 || summary_addr == 0 ||
+      max_procs < 0 || max_procs > SLEEP_MAX_PROCS)
+    return -1;
+
+  buf = (struct proc_sleep_stat *)kalloc();
+  if (buf == 0)
+    return -1;
+
+  memset(&summary, 0, sizeof(summary));
+  summary.freq_pid = -1;
+  summary.longest_pid = -1;
+
+  entries_per_page = PGSIZE / sizeof(*buf);
+  for (i = 0; i < NPROC; i++) {
+    if (!sleepstat_snapshot_proc(i, &entry))
+      continue;
+    active++;
+    summary.total_sleeps += entry.sleep_count;
+    summary.total_wakeups += entry.wakeup_count;
+    summary.total_sleep_cycles += entry.total_sleep_cycles;
+    if (entry.state == SLEEPING)
+      summary.sleeping_now++;
+    if (summary.freq_pid < 0 ||
+        entry.sleep_count > summary.freq_sleep_count) {
+      summary.freq_pid = entry.pid;
+      summary.freq_sleep_count = entry.sleep_count;
+      safestrcpy(summary.freq_name, entry.name, sizeof(summary.freq_name));
+    }
+    if (summary.longest_pid < 0 ||
+    entry.max_sleep_cycles > summary.longest_sleep_cycles) {
+  summary.longest_pid = entry.pid;
+  summary.longest_sleep_cycles = entry.max_sleep_cycles;
+  safestrcpy(summary.longest_name, entry.name, sizeof(summary.longest_name));
+}
+    if (count < max_procs) {
+      buf[staging_count++] = entry;
+      count++;
+      if (staging_count == entries_per_page) {
+        if (copyout(me->pagetable, me->sz,
+                    procs_addr + (uint64)copied_count * sizeof(entry),
+                    (char *)buf,
+                    (uint64)staging_count * sizeof(entry)) < 0) {
+          kfree(buf);
+          return -1;
+        }
+        copied_count += staging_count;
+        staging_count = 0;
+      }
+    }
+  }
+
+  if (staging_count > 0) {
+    if (copyout(me->pagetable, me->sz,
+                procs_addr + (uint64)copied_count * sizeof(entry),
+                (char *)buf,
+                (uint64)staging_count * sizeof(entry)) < 0) {
+      kfree(buf);
+      return -1;
+    }
+  }
+
+  summary.active_count = active;
+  acquire(&tickslock);
+  summary.uptime_ticks = ticks;
+  release(&tickslock);
+
+  if (copyout(me->pagetable, me->sz, summary_addr,
+              (char *)&summary, sizeof(summary)) < 0) {
+    kfree(buf);
+    return -1;
+  }
+  kfree(buf);
+  return count;
+}
+
+// Copy chronological sleep/wakeup events into a kernel page, oldest first.
+int
+kgetsleephist(uint64 hist_addr, int max_events)
+{
+  struct sleep_event *buf;
+  struct proc *me = myproc();
+  int n, i, start;
+
+  if (hist_addr == 0 || max_events < 0 || max_events > SLEEP_HIST_LEN)
+    return -1;
+  if (max_events == 0)
+    return 0;
+
+  buf = (struct sleep_event *)kalloc();
+  if (buf == 0)
+    return -1;
+
+  acquire(&sleephist_lock);
+  n = hist_count;
+  if (n > max_events)
+    n = max_events;
+  start = (hist_idx + SLEEP_HIST_LEN - hist_count) % SLEEP_HIST_LEN;
+  if (n < hist_count)
+    start = (start + hist_count - n) % SLEEP_HIST_LEN;
+  for (i = 0; i < n; i++)
+    buf[i] = sleep_hist[(start + i) % SLEEP_HIST_LEN];
+  release(&sleephist_lock);
+
+  if (copyout(me->pagetable, me->sz, hist_addr, (char *)buf,
+              (uint64)n * sizeof(buf[0])) < 0) {
+    kfree(buf);
+    return -1;
+  }
+  kfree(buf);
+  return n;
 }
 
 // Record one system-wide runtime sample (called from hart 0's timer
